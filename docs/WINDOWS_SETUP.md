@@ -15,7 +15,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements-lock.txt
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
 The lockfile records the tested Python 3.13.15 Windows x64 environment. For another supported Python/platform combination, use `requirements.txt` and run the test suite before deployment.

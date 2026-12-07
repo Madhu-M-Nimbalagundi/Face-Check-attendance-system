@@ -1,12 +1,12 @@
 # GitHub repository metadata
 
-- **Project:** Face Check Attendance System
-- **Repository name:** `face-check-attendance-system`
-- **Description:** Local-first academic attendance management with role-scoped access, reports, audit history, and optional consent-based face matching.
+- **Project name:** Face Check Attendance System
+- **Repository:** `face-check-attendance-system`
+- **Repository URL:** https://github.com/Madhu-M-Nimbalagundi/Face-Check-attendance-system
+- **Suggested description:** Academic attendance platform with dated class sessions, role-scoped reports, audit trails, and optional consent-based face recognition.
 - **Suggested topics:** `attendance-management`, `face-recognition`, `python`, `fastapi`, `sqlite`, `opencv`, `academic-management`, `privacy`
-- **Developer:** Madhu M Nimbalagundi
+- **Presented by:** Madhu M Nimbalagundi
 - **Copyright:** © 2026 Madhu M Nimbalagundi. All rights reserved.
-- **Development/publication dates:** No reliable development start date is recorded. GitHub publication remains pending approval.
-- **Project license:** All Rights Reserved for original project materials; dependency licenses remain separate.
+- **Project license:** All Rights Reserved for original project materials; dependency licenses and notices remain separate.
 
-This file records suggested listing metadata only. No GitHub repository has been created.
+This file keeps the suggested listing text with the project. Repository settings must be edited separately if the description or topics need to change.

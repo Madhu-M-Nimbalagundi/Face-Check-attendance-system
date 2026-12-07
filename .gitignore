@@ -1,25 +1,65 @@
-# Local enrollment images, environment secrets and attendance databases are private runtime data.
+# Runtime databases, attendance exports, and local enrollment data
 var/
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.dump
+*.log
+
+# Local credentials, encryption keys, and certificates
 .env
 .env.*
 !.env.example
-*.sqlite3
-*.sqlite3-shm
-*.sqlite3-wal
-*.db
-*.log
+*.pem
+*.key
+*.p12
+*.pfx
+.netrc
+
+# Participant images, camera/video captures, and biometric arrays
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.bmp
+*.gif
+*.tif
+*.tiff
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.npy
+*.npz
+*.face
+
+# Local backups and editor leftovers
+*.bak
+*.backup
+*.old
+*~
+**/backup*/
+**/backups/
+
+# Python environments and generated files
 .venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
 .coverage
 build/
 dist/
 *.egg-info/
+
+# Personal learning materials and exported private reports
+*.pdf
+**/Smart_Attendance_System_Personal_Learning_Guide.md
+/docs/build_guide.py
+
 .DS_Store
 Thumbs.db
-
-# Personal interview preparation - keep private outside this repository
-/docs/Face_Check_Attendance_System_Project_and_Interview_Guide.pdf
-/docs/build_guide.py
-/Face_Check_Attendance_System_Project_and_Interview_Guide.pdf
