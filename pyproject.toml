@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "face-check-attendance-system"
+version = "1.0.0"
+description = "Local-first academic attendance management with scoped access, reports, audit history, and optional consent-based face matching."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = "LicenseRef-All-Rights-Reserved"
+license-files = ["LICENSE"]
+authors = [{ name = "Madhu M Nimbalagundi" }]
+dependencies = [
+    "fastapi>=0.165.2,<0.166",
+    "starlette>=1.0.1,<2",
+    "uvicorn>=0.34,<1",
+    "opencv-contrib-python>=4.10,<5",
+    "numpy>=1.26,<3",
+    "argon2-cffi>=23.1,<26",
+    "cryptography>=44,<47",
+    "python-dotenv>=1.0,<2",
+    "openpyxl>=3.1,<4",
+    "reportlab>=4.2,<5",
+    "tzdata>=2025.2,<2027",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+app = ["static/*.html", "static/*.css", "static/*.js"]
