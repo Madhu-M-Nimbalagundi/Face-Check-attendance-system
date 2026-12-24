@@ -50,17 +50,21 @@ def attempt_fingerprint(email: str, request: Request) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def login_allowed(fingerprint: str) -> bool:
-    cutoff = (now_kolkata() - timedelta(minutes=LOGIN_WINDOW_MINUTES)).isoformat(timespec="seconds")
-    with database.connection() as db:
-        db.execute("DELETE FROM login_attempts WHERE attempted_at < ?", ((now_kolkata() - timedelta(days=1)).isoformat(timespec="seconds"),))
-        row = db.execute("SELECT COUNT(*) AS n FROM login_attempts WHERE fingerprint=? AND attempted_at>=?", (fingerprint, cutoff)).fetchone()
-        return row["n"] < LOGIN_LIMIT
+def reserve_login_attempt(fingerprint: str) -> int | None:
+    """Check and reserve a rate-limit slot atomically before expensive hashing."""
+    now=now_kolkata()
+    cutoff=(now-timedelta(minutes=LOGIN_WINDOW_MINUTES)).isoformat(timespec="seconds")
+    with database.connection(immediate=True) as db:
+        db.execute("DELETE FROM login_attempts WHERE attempted_at < ?",((now-timedelta(days=1)).isoformat(timespec="seconds"),))
+        count=db.execute("SELECT COUNT(*) FROM login_attempts WHERE fingerprint=? AND attempted_at>=?",(fingerprint,cutoff)).fetchone()[0]
+        if count>=LOGIN_LIMIT:return None
+        return db.execute("INSERT INTO login_attempts(fingerprint,attempted_at) VALUES(?,?)",
+          (fingerprint,now.isoformat(timespec="seconds"))).lastrowid
 
 
-def record_login_attempt(fingerprint: str) -> None:
-    with database.connection() as db:
-        db.execute("INSERT INTO login_attempts(fingerprint,attempted_at) VALUES(?,?)", (fingerprint, now_kolkata().isoformat(timespec="seconds")))
+def release_successful_attempt(attempt_id:int,fingerprint:str):
+    with database.connection(immediate=True) as db:
+        db.execute("DELETE FROM login_attempts WHERE rowid=? AND fingerprint=?",(attempt_id,fingerprint))
 
 
 def create_session(user_id: int, request: Request, remember: bool) -> tuple[str, str, str]:
@@ -68,7 +72,8 @@ def create_session(user_id: int, request: Request, remember: bool) -> tuple[str,
     expires = now + (REMEMBERED_SESSION if remember else SHORT_SESSION)
     raw_token = secrets.token_urlsafe(48)
     digest = token_digest(raw_token)
-    with database.connection() as db:
+    with database.connection(immediate=True) as db:
+        db.execute("DELETE FROM login_sessions WHERE expires_at<=?",(now.isoformat(timespec="seconds"),))
         db.execute("INSERT INTO login_sessions(token_hash,user_id,created_at,expires_at,last_seen_at) VALUES(?,?,?,?,?)",
                    (digest, user_id, now.isoformat(timespec="seconds"), expires.isoformat(timespec="seconds"), now.isoformat(timespec="seconds")))
         user = db.execute("SELECT role,email FROM users WHERE id=?", (user_id,)).fetchone()
@@ -85,13 +90,12 @@ def get_current_user(request: Request) -> dict:
     digest = token_digest(raw_token)
     now = now_kolkata().isoformat(timespec="seconds")
     with database.connection() as db:
-        row = db.execute("""SELECT u.id,u.email,u.role,u.is_active,u.password_change_required,s.token_hash,s.expires_at
-          FROM login_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?""", (digest,)).fetchone()
+        row = db.execute("""SELECT u.id,u.email,u.role,u.is_active,u.password_change_required,s.token_hash,s.expires_at,l.full_name
+          FROM login_sessions s JOIN users u ON u.id=s.user_id LEFT JOIN lecturers l ON l.user_id=u.id WHERE s.token_hash=?""", (digest,)).fetchone()
         if row is None or not row["is_active"] or row["expires_at"] <= now:
-            db.execute("DELETE FROM login_sessions WHERE token_hash=?", (digest,))
             raise HTTPException(401, "Your session has expired. Sign in again.")
         return {"id": row["id"], "email": row["email"], "role": row["role"],
-                "password_change_required": bool(row["password_change_required"]), "session_hash": digest}
+                "password_change_required": bool(row["password_change_required"]), "full_name":row["full_name"], "session_hash": digest}
 
 
 def require_roles(*roles: str):
@@ -102,3 +106,9 @@ def require_roles(*roles: str):
             raise HTTPException(428, "Change your temporary password before continuing.")
         return user
     return dependency
+
+
+def get_active_user(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("password_change_required"):
+        raise HTTPException(428, "Change your temporary password before continuing.")
+    return user

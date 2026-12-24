@@ -4,11 +4,9 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from http.cookies import SimpleCookie
 from pathlib import Path
 from unittest.mock import patch
-from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException, Response
@@ -18,7 +16,7 @@ from app import admin_routes, attendance_routes, auth_routes, database, lecturer
 from app.admin_routes import (AssignmentIn, ClassIn, DepartmentIn, LecturerIn, StudentIn, SubjectIn,
     StudentAttendanceCorrectionIn)
 from app.attendance_routes import RecordIn, SessionIn
-from app.auth_routes import LoginBody, PasswordBody, ResetBody
+from app.auth_routes import LoginBody, ResetBody
 from app.security import get_current_user, hash_password, require_roles
 from app.timeutil import now_kolkata
 from app.timetable_routes import TimetableIn, CancelScheduledSessionIn
@@ -51,6 +49,7 @@ class PlatformRouteTests(unittest.TestCase):
         with self.assertRaisesRegex(RecognitionError,"320×240"):
             crop_faces(np.zeros((239,320,3),dtype=np.uint8))
         with patch("app.recognition.cv2.CascadeClassifier") as cascade:
+            cascade.return_value.empty.return_value=False
             cascade.return_value.detectMultiScale.return_value=[(20,20,100,100)]
             with self.assertRaisesRegex(RecognitionError,"too dark"):
                 crop_faces(np.zeros((240,320,3),dtype=np.uint8))
@@ -72,24 +71,37 @@ class PlatformRouteTests(unittest.TestCase):
         face=np.random.default_rng(4).integers(30,220,(160,160),dtype=np.uint8)
         old_matcher=attendance_routes.matcher
         try:
-            with patch("app.attendance_routes.crop_faces",return_value=[face]):
-                for body in (FaceEnrollment(image=data_url,consent_confirmed=False,identity_confirmed=True),
-                             FaceEnrollment(image=data_url,consent_confirmed=True,identity_confirmed=False)):
+            with patch("app.attendance_routes.crop_faces",side_effect=lambda _,**kwargs: [face + np.uint8(0)]):
+                for body in (FaceEnrollment(images=[data_url]*3,consent_confirmed=False,identity_confirmed=True),
+                             FaceEnrollment(images=[data_url]*3,consent_confirmed=True,identity_confirmed=False)):
                     with self.assertRaises(HTTPException) as refused:
                         attendance_routes.enroll_face(student_id,body,self.admin)
                     self.assertEqual(refused.exception.status_code,422)
                 for key in ("", "not-a-fernet-key"):
                     with patch.dict(os.environ,{"FACE_ENCRYPTION_KEY":key}):
                         with self.assertRaises(HTTPException) as unavailable:
-                            attendance_routes.enroll_face(student_id,FaceEnrollment(image=data_url,consent_confirmed=True,identity_confirmed=True),self.admin)
+                            samples=[face,np.roll(face,1,axis=0),np.roll(face,1,axis=1)]
+                            with patch("app.attendance_routes.crop_faces",side_effect=[[x] for x in samples]):
+                                attendance_routes.enroll_face(student_id,FaceEnrollment(images=[data_url]*3,consent_confirmed=True,identity_confirmed=True),self.admin)
                         self.assertEqual(unavailable.exception.status_code,503)
-                attendance_routes.enroll_face(student_id,FaceEnrollment(image=data_url,consent_confirmed=True,identity_confirmed=True),self.admin)
+            from app.attendance_routes import EnrollmentPreview
+            with patch("app.attendance_routes.crop_faces",return_value=[face]):
+                preview=attendance_routes.enrollment_preview(student_id,EnrollmentPreview(image=data_url,previous=[data_url]),self.admin)
+                self.assertFalse(preview["valid"])
+            with patch("app.attendance_routes.crop_faces",side_effect=[[face],[np.roll(face,1,axis=0)]]):
+                preview=attendance_routes.enrollment_preview(student_id,EnrollmentPreview(image=data_url,previous=[data_url]),self.admin)
+                self.assertTrue(preview["valid"])
+            with self.assertRaises(HTTPException):
+                attendance_routes.enrollment_preview(student_id,EnrollmentPreview(image=data_url),{"id":2,"role":"lecturer"})
+            samples=[face,np.roll(face,1,axis=0),np.roll(face,1,axis=1)]
+            with patch("app.attendance_routes.crop_faces",side_effect=[[x] for x in samples]):
+                attendance_routes.enroll_face(student_id,FaceEnrollment(images=[data_url]*3,consent_confirmed=True,identity_confirmed=True),self.admin)
 
             from app import crypto
             with database.connection() as db:
                 stored=db.execute("SELECT encrypted_image FROM face_profiles WHERE student_id=?",(student_id,)).fetchone()["encrypted_image"]
             plaintext=crypto.decrypt_data(stored)
-            self.assertTrue(plaintext.startswith(b"LBPHT1"))
+            self.assertTrue(plaintext.startswith(b"LBPHM1"))
             self.assertNotIn(b"\xff\xd8",stored)
             restarted=FaceMatcher()
             self.assertEqual(restarted.rebuild(),1)
@@ -97,8 +109,133 @@ class PlatformRouteTests(unittest.TestCase):
             with database.connection() as db:
                 event=db.execute("SELECT 1 FROM audit_logs WHERE action='enroll_face' AND entity_id=?",(str(student_id),)).fetchone()
             self.assertIsNotNone(event)
+            with database.connection() as db:
+                db.execute("UPDATE students SET is_active=0 WHERE id=?",(student_id,))
+            with self.assertRaises(HTTPException) as denial:
+                attendance_routes.delete_face(student_id,{"role":"lecturer"})
+            self.assertEqual(denial.exception.status_code,403)
+            attendance_routes.delete_face(student_id,self.admin)
+            self.assertEqual(restarted.rebuild(),0)
         finally:
             attendance_routes.set_matcher(old_matcher)
+
+    def test_static_exposure_variations_and_expired_match(self):
+        import numpy as np
+        from app.recognition import FaceMatcher, template_from_face, face_from_template
+        face=np.random.default_rng(12).integers(10,110,(160,160),dtype=np.uint8)
+        self.assertFalse(attendance_routes.distinct_views([face,face+20,face*2]))
+        matcher=FaceMatcher()
+        matcher.templates={1:[face_from_template(template_from_face(face))]}
+        self.assertEqual(matcher.identify(face)[0],1)
+        matcher.expires={1:"2000-01-01"}
+        self.assertFalse(matcher.usable_ids())
+        self.assertIsNone(matcher.identify(face)[0])
+
+    def test_duplicate_face_enrollment_preserves_existing_profiles_and_serializes_requests(self):
+        import numpy as np
+        from app.attendance_routes import FaceEnrollment
+        dept=admin_routes.create_department(DepartmentIn(code="DUP",name="Duplicate Test"),self.admin)["id"]
+        class_id=admin_routes.create_class(ClassIn(code="DUP-1",name="Synthetic Class",department_id=dept,semester=1,academic_year="2026-27"),self.admin)["id"]
+        ids=[]
+        for i in range(4):
+            ids.append(admin_routes.create_student(StudentIn(roll_number=f"DUP-{i}",full_name=f"Synthetic Student {i}",department_id=dept,class_id=class_id),self.admin)["id"])
+        other=admin_routes.create_department(DepartmentIn(code="ALT",name="Other department"),self.admin)["id"]
+        section=admin_routes.create_class(ClassIn(code="ALT-1",name="Other class",department_id=other,semester=1,academic_year="2026-27"),self.admin)["id"]
+        with database.connection() as db:
+            db.execute("UPDATE students SET class_id=?,department_id=? WHERE id=?",(section,other,ids[1]))
+        face=np.random.default_rng(44).integers(30,220,(160,160),dtype=np.uint8)
+        samples={"a":face,"b":np.roll(face,1,axis=0),"c":np.roll(face,1,axis=1),
+                 "d":np.roll(face,2,axis=0),"e":np.roll(face,2,axis=1),"f":np.roll(face,3,axis=0)}
+        distinct=np.tile(np.arange(160,dtype=np.uint8),(160,1))
+        samples.update({"g":distinct,"h":np.roll(distinct,8,1),"i":np.roll(distinct,16,1)})
+        body=FaceEnrollment(images=["a","b","c"],consent_confirmed=True,identity_confirmed=True)
+        similar=FaceEnrollment(images=["d","e","f"],consent_confirmed=True,identity_confirmed=True)
+        old_matcher=attendance_routes.matcher
+        attendance_routes.set_matcher(None)
+        def enroll(student,request):
+            try:
+                attendance_routes.enroll_face(student,request,self.admin)
+                return 201
+            except HTTPException as exc:return exc.status_code
+        try:
+            with patch("app.attendance_routes.decode_image",side_effect=lambda key:samples[key]),patch("app.attendance_routes.crop_faces",side_effect=lambda image,**kwargs:[image]):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    outcomes=list(pool.map(lambda sid:enroll(sid,body),ids[:2]))
+                self.assertEqual(sorted(outcomes),[201,409])
+                winner=ids[outcomes.index(201)]
+                with database.connection() as db:
+                    original=db.execute("SELECT encrypted_image FROM face_profiles WHERE student_id=?",(winner,)).fetchone()[0]
+                self.assertEqual(enroll(winner,body),409)
+                self.assertEqual(enroll(ids[2],similar),409)
+                mixed=FaceEnrollment(images=["a","g","b"],consent_confirmed=True,identity_confirmed=True)
+                self.assertEqual(enroll(ids[3],mixed),422)
+                failed=FaceEnrollment(images=["a","a","a"],consent_confirmed=True,identity_confirmed=True,replace=True,reason="Update consented capture")
+                self.assertEqual(enroll(winner,failed),422)
+                with self.assertRaises(HTTPException) as repeated:
+                    attendance_routes.enrollment_preview(winner,attendance_routes.EnrollmentPreview(image="a"),self.admin)
+                self.assertEqual(repeated.exception.status_code,409)
+                with database.connection() as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM face_profiles").fetchone()[0],1)
+                    self.assertEqual(db.execute("SELECT encrypted_image FROM face_profiles WHERE student_id=?",(winner,)).fetchone()[0],original)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM audit_logs WHERE action='enroll_face'").fetchone()[0],1)
+                different=FaceEnrollment(images=["g","h","i"],consent_confirmed=True,identity_confirmed=True)
+                self.assertEqual(enroll(ids[3],different),201)
+                with database.connection() as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM face_profiles").fetchone()[0],2)
+                replacement=FaceEnrollment(images=["d","e","f"],consent_confirmed=True,identity_confirmed=True,replace=True,reason="Update consented capture")
+                with patch("app.attendance_routes.duplicate_severity",return_value="uncertain"):
+                    self.assertEqual(enroll(winner,replacement),409)
+                with database.connection() as db:
+                    self.assertEqual(db.execute("SELECT encrypted_image FROM face_profiles WHERE student_id=?",(winner,)).fetchone()[0],original)
+                self.assertEqual(enroll(winner,replacement),201)
+                with database.connection() as db:
+                    self.assertNotEqual(db.execute("SELECT encrypted_image FROM face_profiles WHERE student_id=?",(winner,)).fetchone()[0],original)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM audit_logs WHERE action='replace_face'").fetchone()[0],1)
+                    self.assertGreaterEqual(db.execute("SELECT COUNT(*) FROM audit_logs WHERE action='duplicate_face_blocked'").fetchone()[0],2)
+        finally:attendance_routes.set_matcher(old_matcher)
+
+    def test_uncertain_enrollment_review_and_existing_conflict_quarantine(self):
+        import numpy as np
+        from app import crypto
+        from app.recognition import FaceMatcher
+        from app.attendance_routes import FaceEnrollment,IdentityDecision
+        dept=admin_routes.create_department(DepartmentIn(code="IDR",name="Identity Review"),self.admin)["id"]
+        cls=admin_routes.create_class(ClassIn(code="IDR-1",name="Synthetic Class",department_id=dept,semester=1,academic_year="2026-27"),self.admin)["id"]
+        dept2=admin_routes.create_department(DepartmentIn(code="ID2",name="Second Department"),self.admin)["id"]
+        cls2=admin_routes.create_class(ClassIn(code="IDR-2",name="Other Class",department_id=dept2,semester=1,academic_year="2026-27"),self.admin)["id"]
+        first=admin_routes.create_student(StudentIn(roll_number="IDR-1",full_name="Synthetic One",department_id=dept,class_id=cls),self.admin)["id"]
+        second=admin_routes.create_student(StudentIn(roll_number="IDR-2",full_name="Synthetic Two",department_id=dept2,class_id=cls2),self.admin)["id"]
+        face=np.random.default_rng(42).integers(30,220,(160,160),dtype=np.uint8)
+        samples={"a":face,"b":np.roll(face,1,0),"c":np.roll(face,1,1)}
+        body=FaceEnrollment(images=list(samples),consent_confirmed=True,identity_confirmed=True)
+        old_matcher=attendance_routes.matcher
+        attendance_routes.set_matcher(None)
+        try:
+            with patch("app.attendance_routes.decode_image",side_effect=lambda key:samples[key]),patch("app.attendance_routes.crop_faces",side_effect=lambda image,**kwargs:[image]):
+                attendance_routes.enroll_face(first,body,self.admin)
+                with self.assertRaises(HTTPException) as strong:
+                    attendance_routes.enroll_face(second,body,self.admin)
+                self.assertEqual(strong.exception.status_code,409)
+                with patch("app.attendance_routes.duplicate_severity",return_value="uncertain"):
+                    with self.assertRaises(HTTPException):
+                        attendance_routes.enroll_face(second,body,self.admin)
+                    review=attendance_routes.identity_reviews(self.admin)[0]
+                    self.assertEqual(review["state"],"pending")
+                    with self.assertRaises(HTTPException):
+                        attendance_routes.resolve_identity(review["id"],IdentityDecision(distinct_confirmed=True,reason="Identity verified in person"),{"id":99,"role":"lecturer"})
+                    attendance_routes.resolve_identity(review["id"],IdentityDecision(distinct_confirmed=True,reason="Synthetic distinct identity review"),self.admin)
+                    attendance_routes.enroll_face(second,body,self.admin)
+                # The actual stored templates are identical in this fixture.
+                # Independent recognition rejects the ambiguous ranking despite approval.
+                matcher=FaceMatcher();matcher.rebuild()
+                self.assertIsNone(matcher.identify(face)[0])
+                with database.connection(immediate=True) as db:
+                    db.execute("DELETE FROM face_identity_reviews WHERE kind='existing'")
+                matcher.rebuild()
+                self.assertEqual(matcher.blocked,{first,second})
+                self.assertFalse(matcher.ready)
+                self.assertIsNone(matcher.identify(face,allowed_ids={first})[0])
+        finally:attendance_routes.set_matcher(old_matcher)
 
     def test_authentication_sessions_rate_limits_and_password_reset(self):
         response=Response()
@@ -138,7 +275,7 @@ class PlatformRouteTests(unittest.TestCase):
             student_id=admin_routes.create_student(StudentIn(roll_number=roll,full_name=name,department_id=department_id,class_id=class_id),self.admin)["id"]
             student_ids.append(student_id)
             admin_routes.enroll_student(student_id,admin_routes.EnrollmentIn(subject_id=subject_id,enrolled_from="2026-01-01"),self.admin)
-        lecturer_result=admin_routes.create_lecturer(LecturerIn(email="lecturer@example.invalid",full_name="Taylor Example",staff_code="T-001"),self.admin)
+        lecturer_result=admin_routes.create_lecturer(LecturerIn(email="lecturer@example.invalid",full_name="Kavya Rao",staff_code="T-001"),self.admin)
         lecturer_id=lecturer_result["user_id"]
         admin_routes.assign_subject(lecturer_id,AssignmentIn(subject_id=subject_id,class_id=class_id),self.admin)
         lecturer={"id":lecturer_id,"email":lecturer_result["email"],"role":"lecturer","password_change_required":False,"session_hash":"lecturer-test"}
@@ -170,13 +307,13 @@ class PlatformRouteTests(unittest.TestCase):
             attendance_routes.create_session(SessionIn(subject_id=subject_id,class_id=class_id),lecturer)
         self.assertEqual(ad_hoc.exception.status_code,409)
         detail=attendance_routes.session_detail(session["id"],lecturer)
-        self.assertEqual([s["status"] for s in detail["students"]],["absent","absent"])
+        self.assertEqual([s["status"] for s in detail["students"]],["pending","pending"])
         import base64,cv2,numpy as np
         ok,encoded=cv2.imencode(".jpg",np.full((240,320,3),127,dtype=np.uint8));self.assertTrue(ok)
         data_url="data:image/jpeg;base64,"+base64.b64encode(encoded.tobytes()).decode()
         class FixedMatcher:
             ready=True
-            def identify(self,_face):return student_ids[0],12.5
+            def identify(self,_face,**kwargs):return student_ids[0],12.5
         old_matcher=attendance_routes.matcher
         attendance_routes.set_matcher(FixedMatcher())
         try:
@@ -191,7 +328,7 @@ class PlatformRouteTests(unittest.TestCase):
                     self.assertIn("exactly one",multiple["message"])
                 class UnknownMatcher:
                     ready=True
-                    def identify(self,_face):return None,80.0
+                    def identify(self,_face,**kwargs):return None,80.0
                 attendance_routes.set_matcher(UnknownMatcher())
                 unknown=attendance_routes.recognize(session["id"],attendance_routes.RecognitionIn(image=data_url),lecturer)
                 self.assertFalse(unknown["matches"][0]["recognized"])
@@ -199,7 +336,7 @@ class PlatformRouteTests(unittest.TestCase):
                 self.assertIn("Unknown face",unknown["message"])
                 class OutOfClassMatcher:
                     ready=True
-                    def identify(self,_face):return 999999,12.5
+                    def identify(self,_face,**kwargs):return 999999,12.5
                 attendance_routes.set_matcher(OutOfClassMatcher())
                 out_of_class=attendance_routes.recognize(session["id"],attendance_routes.RecognitionIn(image=data_url),lecturer)
                 self.assertFalse(out_of_class["matches"][0]["recognized"])
@@ -211,27 +348,28 @@ class PlatformRouteTests(unittest.TestCase):
                         attendance_routes.recognize(session["id"],attendance_routes.RecognitionIn(image=data_url),lecturer)
                     self.assertEqual(poor.exception.status_code,422)
                 with database.connection() as db:
-                    self.assertEqual(db.execute("SELECT status FROM attendance_records WHERE session_id=? AND student_id=?",(session["id"],student_ids[0])).fetchone()["status"],"absent")
+                    self.assertEqual(db.execute("SELECT status FROM attendance_records WHERE session_id=? AND student_id=?",(session["id"],student_ids[0])).fetchone()["status"],"pending")
                 result=attendance_routes.confirm_recognition(session["id"],attendance_routes.RecognitionConfirmIn(image=data_url,student_id=student_ids[0]),lecturer)
                 self.assertTrue(result["ok"])
                 with self.assertRaises(HTTPException) as duplicate_face:
                     attendance_routes.confirm_recognition(session["id"],attendance_routes.RecognitionConfirmIn(image=data_url,student_id=student_ids[0]),lecturer)
                 self.assertEqual(duplicate_face.exception.status_code,409)
         finally:attendance_routes.set_matcher(old_matcher)
-        attendance_routes.correct_attendance(session["id"],student_ids[0],RecordIn(status="present"),lecturer)
+        attendance_routes.correct_attendance(session["id"],student_ids[0],RecordIn(status="present",reason="Verified attendance"),lecturer)
+        attendance_routes.correct_attendance(session["id"],student_ids[1],RecordIn(status="absent",reason="Verified absence"),lecturer)
         summary=lecturer_routes.subject_attendance(subject_id,class_id,lecturer)
         self.assertEqual(summary[0]["percentage"],100.0)
         self.assertEqual(summary[0]["sessions_conducted"],1)
         self.assertEqual(summary[0]["missed"],0)
         self.assertEqual(summary[1]["percentage"],0.0)
         self.assertEqual(summary[1]["missed"],1)
-        attendance_routes.correct_attendance(session["id"],student_ids[0],RecordIn(status="present"),lecturer)
+        attendance_routes.correct_attendance(session["id"],student_ids[0],RecordIn(status="present",reason="Verified attendance"),lecturer)
         summary_after=lecturer_routes.subject_attendance(subject_id,class_id,lecturer)
         self.assertEqual(summary_after[0]["percentage"],100.0)
         self.assertEqual(summary_after[1]["percentage"],0.0)
         cancelled_entry=timetable_routes.create_timetable_entry(TimetableIn(subject_id=subject_id,class_id=class_id,lecturer_user_id=lecturer_id,classroom="Room 1",day_of_week=current.weekday(),start_time="11:00",end_time="12:00",effective_from=today),self.admin)
         with patch("app.timetable_routes.now_kolkata",return_value=current):cancelled=timetable_routes.conduct_scheduled_class(cancelled_entry["id"],lecturer)
-        attendance_routes.cancel_session(cancelled["id"],lecturer)
+        timetable_routes.cancel_scheduled_session(cancelled["class_session_id"],CancelScheduledSessionIn(reason="Class cancelled"),self.admin)
         with database.connection() as db:
             self.assertEqual(db.execute("SELECT session_status FROM class_sessions WHERE attendance_session_id=?",(cancelled["id"],)).fetchone()["session_status"],"cancelled")
         reasoned_entry=timetable_routes.create_timetable_entry(TimetableIn(subject_id=subject_id,class_id=class_id,lecturer_user_id=lecturer_id,classroom="Room 1",day_of_week=current.weekday(),start_time="13:00",end_time="14:00",effective_from=today),self.admin)

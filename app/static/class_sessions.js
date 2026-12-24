@@ -1,7 +1,7 @@
 async function classSessionsPage(){
   const admin=state.user.role==='admin';
   const base=admin?'/api/admin/class-sessions':'/api/lecturer/class-sessions';
-  state.classSessionFilters=state.classSessionFilters||{};
+  state.classSessionFilters=state.classSessionFilters||(state.health?.laptop_mode?{from_date:today(),to_date:today()}:{});
   const filters=state.classSessionFilters;
   const query=new URLSearchParams();
   Object.entries(filters).forEach(([key,value])=>{if(value)query.set(key,value)});
@@ -15,8 +15,8 @@ async function classSessionsPage(){
   const body=table(rows,headers,row=>{
     const actual=row.actual_started_at?esc(dateTime(row.actual_started_at))+' – '+esc(dateTime(row.actual_ended_at)):'—';
     const actions=[];
-    if(row.session_status==='scheduled'&&row.session_date<=today())actions.push('<button class="table-action" data-conduct-session="'+row.session_id+'">Conduct</button>');
-    if(row.session_status==='scheduled')actions.push('<button class="table-action danger" data-cancel-class-session="'+row.session_id+'">Cancel</button>');
+    if(row.session_status==='scheduled'&&row.session_date===today())actions.push('<button class="table-action" data-conduct-session="'+row.session_id+'">Conduct</button>');
+    if(row.session_status==='scheduled'||(admin&&row.session_status==='conducted'))actions.push('<button class="table-action danger" data-cancel-class-session="'+row.session_id+'">Cancel</button>');
     if(row.attendance_session_id)actions.push('<button class="table-action" data-session="'+row.attendance_session_id+'">Roster</button>');
     return '<tr><td>'+row.session_id+'</td>'+(admin?'<td>'+esc(row.lecturer_name)+'</td>':'')+
       '<td>'+esc(row.subject_code)+' · '+esc(row.subject_name)+'</td><td>'+esc(row.class_code)+' · '+esc(row.class_name)+'<div class="subject-meta">Semester '+row.semester+'</div></td>'+

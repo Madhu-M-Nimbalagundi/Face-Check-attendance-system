@@ -1,0 +1,41 @@
+.live-view{background:#0d2036;color:#ebf5ff;border-radius:18px;padding:clamp(12px,2vw,25px);margin-bottom:18px;overflow:auto;overflow-wrap:anywhere}
+.live-view :is(h2,h3,p){color:inherit;margin:6px 0}
+.live-view header,.lvTime,.lvActions{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
+.lvTime{font-size:14px;color:#98ddff;margin:15px 0}
+.lvGrid{display:grid;grid-template-columns:minmax(0,2fr) minmax(215px,1fr);gap:16px}
+.lvStage,.live-view aside{display:grid;background:#061426;border-radius:14px;align-content:center;text-align:center;overflow:hidden}
+.live-view aside{padding:18px;background:#183451;justify-items:center}
+.live-view aside:empty:before{content:"Waiting for a verified face";color:#bdd5ea}
+.live-view aside strong{color:#59e8b2}
+.live-view aside canvas{border-radius:18px;max-width:100%;margin-bottom:14px}
+#lvStream{width:100%;height:auto;max-height:65vh;object-fit:contain}
+#lvHint{padding:9px;font-weight:600}
+#lvStaff{margin-top:16px}
+#lvStaff table{background:white;color:#183451}
+.lvDialog{margin:0;padding:0;max-width:none;max-height:none;width:100vw;height:100dvh;border:none;background:#0d2036}
+.lvDialog::backdrop{background:#0d2036}
+.lvDialog #lvStaff{display:none}
+.live-view:fullscreen,.lvDialog .live-view{height:100%;margin:0;border-radius:0}
+@media(max-width:780px){.lvGrid{grid-template-columns:1fr}.live-view aside canvas{width:96px}.live-view{font-size:14px}.lvTime{font-size:12px}}
+
+.live-view aside{gap:8px;min-width:0}
+.live-view aside .table-scroll{width:100%;text-align:left}
+.live-view .table-scroll{background:#fff;color:#253c54}
+.live-view aside .table-scroll tbody th[scope=row]{width:auto}
+.live-view aside .table-scroll td,.live-view aside .table-scroll th{font-size:12px;padding:6px 7px}
+.live-view aside .table-scroll caption{font-size:12px;padding:7px}
+.live-view aside canvas{margin-bottom:0}
+#lvStaff{display:grid;gap:12px}
+@media(max-width:780px){.live-view aside{padding:12px}.live-view aside .table-scroll th[scope=row]{max-width:120px}}
+
+@media(min-width:781px){
+  .lvGrid{grid-template-columns:minmax(0,1.55fr) minmax(300px,1fr)}
+  .live-view aside canvas{width:112px;height:112px}
+  .live-view aside{gap:5px;padding:14px}
+  .live-view aside .table-scroll th[scope=col]{overflow-wrap:normal}
+}
+@media(max-width:780px){.live-view aside .table-scroll th[scope=col]{overflow-wrap:normal}}
+
+.live-view.capture-ended .lvGrid{grid-template-columns:1fr}
+.live-view.capture-ended #lvStream,.live-view.capture-ended #lvCard{display:none}
+.live-view.capture-ended .lvStage{min-height:54px}
