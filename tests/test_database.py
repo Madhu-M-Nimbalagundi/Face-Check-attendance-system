@@ -34,6 +34,28 @@ class DatabaseTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 db.execute("INSERT INTO attendance_records(session_id,student_id,status,method,marked_by,updated_at) VALUES(1,1,'present','manual',1,'2026-12-06')")
 
+    def test_v5_migration_preserves_submitted_and_pending_history(self):
+        from app.migrations_v6 import upgrade
+        db=sqlite3.connect(":memory:")
+        db.row_factory=sqlite3.Row
+        db.executescript("""
+          CREATE TABLE schema_version(version INTEGER NOT NULL); INSERT INTO schema_version VALUES(5);
+          CREATE TABLE users(id INTEGER PRIMARY KEY); CREATE TABLE students(id INTEGER PRIMARY KEY);
+          CREATE TABLE subjects(id INTEGER PRIMARY KEY); CREATE TABLE classes(id INTEGER PRIMARY KEY);
+          CREATE TABLE lecturers(user_id INTEGER PRIMARY KEY);
+          CREATE TABLE attendance_sessions(id INTEGER PRIMARY KEY,attendance_submitted_at TEXT);
+          CREATE TABLE attendance_records(session_id INTEGER,student_id INTEGER,status TEXT,method TEXT,
+            checked_at TEXT,marked_by INTEGER,updated_at TEXT,PRIMARY KEY(session_id,student_id));
+          INSERT INTO attendance_sessions VALUES(1,'2026-12-01'),(2,NULL);
+          INSERT INTO attendance_records VALUES(1,1,'present','manual',NULL,1,'2026-12-01'),
+            (2,1,'absent','manual',NULL,1,'2026-12-02');
+        """)
+        upgrade(db);upgrade(db)
+        self.assertEqual([r[0] for r in db.execute("SELECT status FROM attendance_records ORDER BY session_id")],["present","pending"])
+        self.assertEqual([r[0] for r in db.execute("SELECT status FROM attendance_records_v5 ORDER BY session_id")],["present","absent"])
+        self.assertEqual(db.execute("SELECT version FROM schema_version").fetchone()[0],6)
+        db.close()
+
     def test_previous_schema_migrates_session_timestamps_and_timetable_index(self):
         old_path=self.temp.name+"/old.sqlite3"
         old=sqlite3.connect(old_path)

@@ -13,7 +13,7 @@ from .timeutil import now_kolkata
 
 DATA_DIR = Path(os.environ.get("ATTENDANCE_DATA_DIR", Path(__file__).resolve().parents[1] / "var"))
 DB_PATH = DATA_DIR / "academic.sqlite3"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 10
 
 
 def connect() -> sqlite3.Connection:
@@ -26,10 +26,10 @@ def connect() -> sqlite3.Connection:
 
 
 @contextmanager
-def connection() -> Iterator[sqlite3.Connection]:
+def connection(*, immediate: bool = False) -> Iterator[sqlite3.Connection]:
     conn = connect()
     try:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         yield conn
         conn.commit()
     except Exception:
@@ -39,7 +39,36 @@ def connection() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def backup_database() -> Path:
+    """Create a consistent, non-overwriting SQLite backup without copying keys."""
+    import uuid
+    from datetime import datetime, timezone
+    if not DB_PATH.is_file():raise FileNotFoundError("Database does not exist.")
+    folder=DATA_DIR/"backups"
+    folder.mkdir(parents=True,exist_ok=True)
+    target=folder/("academic-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+uuid.uuid4().hex[:8]+".sqlite3")
+    source=sqlite3.connect(DB_PATH.resolve().as_uri()+"?mode=ro",uri=True)
+    try:
+        with target.open("xb"):pass
+        dest=sqlite3.connect(target)
+        try:source.backup(dest)
+        finally:dest.close()
+    finally:source.close()
+    return target
+
+
+def backup_before_upgrade() -> None:
+    if not DB_PATH.is_file() or not DB_PATH.stat().st_size:return
+    source=sqlite3.connect(DB_PATH.resolve().as_uri()+"?mode=ro",uri=True)
+    try:
+        try:row=source.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+        except sqlite3.OperationalError:return
+    finally:source.close()
+    if row and row[0]<SCHEMA_VERSION:backup_database()
+
+
 def initialize() -> None:
+    backup_before_upgrade()
     statements = [
         "CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS roles(name TEXT PRIMARY KEY CHECK(name IN ('admin','lecturer')))",
@@ -73,7 +102,7 @@ def initialize() -> None:
             db.execute(statement)
         version = db.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
         if version is None:
-            db.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
+            db.execute("INSERT INTO schema_version(version) VALUES (5)")
         elif version["version"] in (1, 2, 3, 4):
             columns = {row["name"] for row in db.execute("PRAGMA table_info(attendance_sessions)").fetchall()}
             if "ended_at" not in columns:
@@ -93,8 +122,8 @@ def initialize() -> None:
               LEFT JOIN timetable_entries te ON te.id=se.timetable_entry_id""")
             db.execute("UPDATE class_sessions SET timetable_entry_id=(SELECT timetable_entry_id FROM attendance_sessions WHERE id=class_sessions.attendance_session_id) WHERE attendance_session_id IS NOT NULL")
             db.execute("UPDATE class_sessions SET attendance_status='submitted' WHERE attendance_session_id IN (SELECT id FROM attendance_sessions WHERE attendance_submitted_at IS NOT NULL)")
-            db.execute("UPDATE schema_version SET version=?", (SCHEMA_VERSION,))
-        elif version["version"] != SCHEMA_VERSION:
+            db.execute("UPDATE schema_version SET version=5")
+        elif version["version"] not in (5, 6, 7, 8, 9, 10):
             raise RuntimeError(f"Database schema {version['version']} needs a migration to {SCHEMA_VERSION}.")
         db.execute("CREATE INDEX IF NOT EXISTS idx_timetable_scope ON timetable_entries(lecturer_user_id,day_of_week,is_active)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_timetable_class ON timetable_entries(class_id,day_of_week,is_active)")
@@ -124,6 +153,29 @@ def initialize() -> None:
           WHERE attendance_session_id=NEW.id;
         END""")
         db.executemany("INSERT OR IGNORE INTO roles(name) VALUES (?)", [("admin",), ("lecturer",)])
+        version=db.execute("SELECT version FROM schema_version LIMIT 1").fetchone()[0]
+        if version==5:
+            from .migrations_v6 import upgrade
+            upgrade(db)
+        if db.execute("SELECT version FROM schema_version LIMIT 1").fetchone()[0]==6:
+            from .migrations_v7 import upgrade
+            upgrade(db)
+        if db.execute("SELECT version FROM schema_version LIMIT 1").fetchone()[0]==7:
+            from .migrations_v8 import upgrade
+            upgrade(db)
+        if db.execute("SELECT version FROM schema_version LIMIT 1").fetchone()[0]==8:
+            from .migrations_v9 import upgrade
+            upgrade(db)
+        from .migrations_v10 import upgrade
+        upgrade(db)
+        from .checkpoint_auto import initialize as initialize_automatic_checkpoints
+        initialize_automatic_checkpoints(db)
+        from .student_management import initialize as initialize_student_management
+        initialize_student_management(db)
+        # One-time catalogue addition. Respect subsequent admin renames.
+        if not db.execute("SELECT 1 FROM audit_logs WHERE action='assessment_label_seed'").fetchone():
+            db.execute("INSERT OR IGNORE INTO checkpoint_types(name) VALUES('Internal Assessment')")
+            audit(db,None,'assessment_label_seed','checkpoint_type')
 
 
 def purge_expired_faces() -> int:
@@ -150,10 +202,11 @@ def get_user_by_email(email: str):
         return dict(row) if row else None
 
 
-def list_students(scope_user_id: int | None = None, subject_id: int | None = None, class_id: int | None = None) -> list[dict]:
+def list_students(scope_user_id: int | None = None, subject_id: int | None = None, class_id: int | None = None, include_inactive:bool=False) -> list[dict]:
     sql = """SELECT s.id,s.roll_number,s.full_name,s.email,s.department_id,s.class_id,c.name AS class_name,
-      d.name AS department_name,s.is_active FROM students s JOIN classes c ON c.id=s.class_id
-      JOIN departments d ON d.id=s.department_id WHERE s.is_active=1"""
+      d.name AS department_name,d.code AS department_code,c.code AS class_code,c.semester,c.academic_year,s.is_active FROM students s JOIN classes c ON c.id=s.class_id
+      JOIN departments d ON d.id=s.department_id WHERE 1=1"""
+    if not include_inactive:sql+=" AND s.is_active=1"
     args: list = []
     if scope_user_id is not None:
         sql += " AND EXISTS(SELECT 1 FROM lecturer_subject_assignments a WHERE a.lecturer_user_id=? AND a.class_id=s.class_id AND a.subject_id=?)"
@@ -166,22 +219,43 @@ def list_students(scope_user_id: int | None = None, subject_id: int | None = Non
         return [dict(r) for r in db.execute(sql, args).fetchall()]
 
 
+def owns_session(db, session, user):
+    """Require both the recorded lecturer and a current teaching assignment."""
+    if user["role"] == "admin":
+        return True
+    return session["lecturer_user_id"] == user["id"] and bool(db.execute(
+        "SELECT 1 FROM lecturer_subject_assignments WHERE lecturer_user_id=? AND subject_id=? AND class_id=?",
+        (user["id"], session["subject_id"], session["class_id"])).fetchone())
+
+
 def attendance_summary(subject_id: int, class_id: int, scope_user_id: int | None = None) -> list[dict]:
-    sql = """SELECT s.id,s.roll_number,s.full_name,
-      COALESCE(SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END),0) AS attended,
-      COALESCE(SUM(CASE WHEN a.status='present' THEN 1 ELSE 0 END),0) AS present_count,
-      COALESCE(SUM(CASE WHEN a.status='late' THEN 1 ELSE 0 END),0) AS late_count,
-      COUNT(DISTINCT se.id) AS eligible_sessions,MAX(CASE WHEN a.status IN ('present','late') THEN se.started_at END) AS last_attendance_date,MAX(a.checked_at) AS last_checkin,
-      CASE WHEN COUNT(DISTINCT se.id)=0 THEN 0.0 ELSE ROUND(100.0*SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END)/COUNT(DISTINCT se.id),1) END AS percentage
-      FROM students s JOIN subject_enrollments e ON e.student_id=s.id AND e.subject_id=?
-      LEFT JOIN attendance_sessions se ON se.subject_id=e.subject_id AND se.class_id=s.class_id AND se.status='conducted'
-       AND substr(se.started_at,1,10)>=date(e.enrolled_from) AND (e.enrolled_until IS NULL OR substr(se.started_at,1,10)<=date(e.enrolled_until))
-      LEFT JOIN attendance_records a ON a.session_id=se.id AND a.student_id=s.id
-      WHERE s.is_active=1 AND s.class_id=?"""
-    args: list = [subject_id, class_id]
+    sql="""WITH roster AS (
+      SELECT st.id FROM students st JOIN subject_enrollments e ON e.student_id=st.id
+        WHERE st.class_id=? AND e.subject_id=? AND st.is_active=1
+      UNION SELECT ar.student_id FROM attendance_records ar JOIN attendance_sessions se ON se.id=ar.session_id
+        WHERE se.class_id=? AND se.subject_id=? AND se.status='conducted' AND (? IS NULL OR se.lecturer_user_id=?)
+      ), records AS (
+        SELECT ar.*,se.started_at FROM attendance_records ar JOIN attendance_sessions se ON se.id=ar.session_id
+        WHERE se.class_id=? AND se.subject_id=? AND se.status='conducted' AND (? IS NULL OR se.lecturer_user_id=?)
+      )
+      SELECT st.id,st.roll_number,st.full_name,
+        COUNT(CASE WHEN a.status IN ('present','late') THEN 1 END) attended,
+        COUNT(CASE WHEN a.status='present' THEN 1 END) present_count,
+        COUNT(CASE WHEN a.status='late' THEN 1 END) late_count,
+        COUNT(a.session_id) eligible_sessions,
+        COUNT(CASE WHEN a.status IN ('present','late','absent') THEN 1 END) finalized_sessions,
+        COUNT(CASE WHEN a.status IN ('pending','late_pending') THEN 1 END) pending_count,
+        COUNT(CASE WHEN a.status='absent' THEN 1 END) absent_count,
+        MAX(CASE WHEN a.status IN ('present','late') THEN a.started_at END) last_attendance_date,
+        MAX(a.checked_at) last_checkin,
+        ROUND(100.0*COUNT(CASE WHEN a.status IN ('present','late') THEN 1 END)/
+          NULLIF(COUNT(CASE WHEN a.status IN ('present','late','absent') THEN 1 END),0),1) percentage
+      FROM roster r JOIN students st ON st.id=r.id LEFT JOIN records a ON a.student_id=st.id
+      WHERE 1=1"""
+    args=[class_id,subject_id]+[class_id,subject_id,scope_user_id,scope_user_id]*2
     if scope_user_id is not None:
-        sql += " AND EXISTS(SELECT 1 FROM lecturer_subject_assignments x WHERE x.lecturer_user_id=? AND x.subject_id=? AND x.class_id=s.class_id)"
-        args.extend([scope_user_id, subject_id])
-    sql += " GROUP BY s.id ORDER BY s.roll_number"
+        sql+=" AND EXISTS(SELECT 1 FROM lecturer_subject_assignments x WHERE x.lecturer_user_id=? AND x.subject_id=? AND x.class_id=?)"
+        args.extend([scope_user_id,subject_id,class_id])
+    sql+=" GROUP BY st.id ORDER BY st.roll_number"
     with connection() as db:
-        return [dict(r) for r in db.execute(sql, args).fetchall()]
+        return [dict(r) for r in db.execute(sql,args).fetchall()]

@@ -1,207 +1,149 @@
 # Face Check Attendance System
 
-**Smart Attendance System with role-based workflows and optional face matching**
+Face Check Attendance System is an academic attendance management application built with Python, FastAPI and OpenCV. It combines class scheduling, consent-based facial recognition, manual attendance correction and reporting in a local web application.
 
-**Madhu M Nimbalagundi · © 2026**
-
-I built this project to make academic attendance traceable to actual class sessions, with separate administrative and lecturer workflows. Administrators manage academic records and institution-wide reports. Lecturers conduct their assigned sessions and review attendance; authorized users can also use an optional face-matching aid before confirming a record.
-
-The application is a local-first academic project built with FastAPI, SQLite, and a responsive browser interface. Face recognition is a convenience feature, not identity proof: every suggestion requires authorized-user review and explicit confirmation.
-
-## Problem and goals
-
-Attendance data is useful only when it is linked to the right students, subjects, enrollment periods, and classes that actually took place. A recurring timetable represents a plan; it should not by itself increase conducted-class counts. This system stores dated class-session records, makes attendance changes auditable, scopes lecturer access to assigned classes, and generates reports from database records.
-
-The project aims to:
-
-- Keep scheduled, conducted, and cancelled classes distinct.
-- Tie each attendance record to one student and one conducted session.
-- Give administrators institution-wide reports while limiting lecturers to assigned classes.
-- Support manual attendance and an optional consent-based face-matching workflow.
-- Keep corrections and important account/attendance actions in an audit history.
+**Developer:** Madhu M Nimbalagundi
 
 ## Features
 
-- **Academic administration:** manage departments, classes, semesters, subjects, warning thresholds, students, lecturer accounts, subject enrollment, and lecturer assignments.
-- **Dated class sessions:** recurring timetable entries materialize into dated database records. Lecturers mark a scheduled class conducted; administrators can review or cancel records. A schedule entry alone is never counted as a conducted class.
-- **Attendance:** create an eligible roster when a class is conducted; record present, late, or absent; submit a roster; require a reason for corrections; prevent duplicate student/session records.
-- **Student attendance overview:** search by name or roll number; inspect semester, academic-year, and date-filtered attendance; open date-wise subject history; export reports to Excel or PDF.
-- **Lecturer engagement and reports:** review conducted, scheduled, and cancelled activity, pending/submitted attendance, and subject-wise activity. Reports include student, subject, lecturer, and session views.
-- **Dashboards and notifications:** show database-backed totals, low-attendance warnings, upcoming classes, and pending attendance submissions, scoped to the signed-in role.
-- **Optional face matching:** enroll one clear face after consent and operator identity verification; process webcam frames locally; preview the suggested student and matching distance; require explicit lecturer confirmation before recording attendance.
-- **Audit history:** record attendance corrections, face enrollment/confirmation, sign-in activity, and other important administrative actions.
+- Administrator and lecturer accounts with server-side access control.
+- Departments, subjects, classrooms, student registration, recoverable archiving and semester promotion.
+- Timetables, dated class sessions, camera assignments and scheduled checkpoints.
+- Guided three-view face enrollment, image quality validation and duplicate identity review.
+- Automatic attendance credit for eligible completed checkpoints, with late and uncertain results routed for review.
+- Student attendance graphs, subject and lecturer reports, PDF and Excel exports, and audit history.
 
-## Technology
+## Technology stack
 
-| Area | Technology |
-|---|---|
-| Backend and API | Python, FastAPI, Uvicorn |
-| Data | SQLite with foreign keys, constraints, indexes, and versioned schema initialization |
-| Browser interface | HTML, CSS, and vanilla JavaScript served by the FastAPI application |
-| Face pipeline | OpenCV-contrib Haar cascade detection and LBPH histogram comparison; NumPy arrays |
-| Authentication and protection | Argon2 password hashing, opaque server-side sessions, Fernet encryption, same-origin checks, and security headers |
-| Reports | openpyxl for Excel and ReportLab for PDF |
-| Tests | Python `unittest`, synthetic records, and mocked image frames |
-
-`requirements-lock.txt` captures the tested Windows x64 / Python 3.13.15 environment. `requirements.txt` contains supported package ranges. Third-party package and bundled-asset notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+| Component | Technologies |
+| --- | --- |
+| Backend | Python, FastAPI, Uvicorn |
+| Frontend | HTML, CSS, JavaScript |
+| Database | SQLite |
+| Face recognition | OpenCV Haar cascades, LBPH, NumPy |
+| Security | Argon2, Fernet encryption, role-based authorization |
+| Reporting | openpyxl, ReportLab |
+| Testing | unittest, HTTPX, Playwright |
 
 ## Architecture
 
-One Uvicorn process serves both the browser UI and JSON API from the same origin. The browser does not access SQLite directly; FastAPI authenticates and authorizes each request, validates input, then reads or updates the database.
-
-```text
-Browser (HTML/CSS/JavaScript)
-          │ same-origin API requests
-          ▼
-FastAPI routes ── authentication and role checks
-          │
-          ├── SQLite records and audit events
-          └── OpenCV detection/matching for face workflows
+```mermaid
+flowchart TD
+    Staff["Administrator / Lecturer"] --> UI["Browser interface"]
+    UI -->|"HTTP API + session cookie"| API["FastAPI"]
+    API --> Academic["Academic records and reports"]
+    API --> Enrollment["Face enrollment"]
+    Camera["Configured classroom camera"] --> Checkpoint["Checkpoint worker"]
+    Enrollment --> Vision["Haar detection and LBPH"]
+    Checkpoint --> Vision
+    Vision --> Policy["Session mapping, eligibility and review"]
+    Academic --> DB[("SQLite")]
+    Enrollment --> DB
+    Policy --> DB
+    DB --> Reports["Attendance graphs, PDF and Excel"]
 ```
 
-Route modules separate authentication, administration, lecturer views, attendance, timetables, and performance reports. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and operational limits.
+The browser handles enrollment and staff interaction. A single local Uvicorn process serves the API and interface and runs the checkpoint worker. See [architecture notes](docs/ARCHITECTURE.md) for the code organization.
 
-## How attendance works
+## Database design
 
-1. An administrator creates academic records, enrolls students in subjects, assigns lecturers, and defines a timetable.
-2. The application materializes dated `class_sessions` records for scheduled occurrences.
-3. The assigned lecturer marks a scheduled class conducted. The backend creates an attendance session and roster for eligible students.
-4. The lecturer records attendance manually or scans faces. A scan returns a suggestion only; attendance remains unchanged.
-5. On confirmation, the server processes the frame again, checks the selected student against the match and roster, rechecks the session and duplicate status, then writes the attendance record and audit event.
-6. The lecturer submits the roster. Conducted totals are calculated from unique conducted sessions; cancelled and merely scheduled sessions are excluded.
-
-## Face enrollment and matching
-
-The browser captures a single frame only after the operator starts the camera. Enrollment asks for participant consent and in-person verification of the selected student record. The server requires exactly one detected face and checks capture dimensions, brightness, and blur. It converts a grayscale face crop to an LBPH histogram and encrypts the versioned template with Fernet before storing it in SQLite. New raw camera frames and continuous footage are not stored.
-
-During scanning, frames are sent to the local same-origin recognition API one at a time. OpenCV compares the query histogram against decrypted enrolled templates. The configured maximum LBPH distance is 65; a lower value is closer under this metric. This distance is not a probability, confidence value, or accuracy guarantee. Unknown matches and poor captures do not mark attendance. The lecturer must review and confirm a suggested student, and the server rechecks the frame before recording attendance.
-
-The software cannot independently establish legal identity during first enrollment; an authorized operator must verify the participant in person. Browser permission prompts, physical camera behavior, lighting, and recognition accuracy require on-device testing with a consenting participant.
-
-## Database overview
-
-The schema is currently version 5 and is initialized by `app/database.py`. Important relationships include:
-
-- `departments`, `classes`, and `subjects` define the academic structure.
-- `students` refer to a department and class; `subject_enrollments` link students to subjects and enrollment dates.
-- `users` hold sign-in accounts; `lecturers` extend lecturer accounts. `lecturer_subject_assignments` define permitted subject/class pairs.
-- `timetable_entries` define recurring schedules; `class_sessions` store dated scheduled, conducted, or cancelled occurrences.
-- `attendance_sessions` hold a roster; `attendance_records` link a student to a session. Their `(session_id, student_id)` primary key prevents duplicate records.
-- `face_profiles` store Fernet-encrypted LBPH templates, consent time, and an optional deletion date. The database column retains the legacy name `encrypted_image`; new enrollments store a template, not a photograph.
-- `login_sessions`, `login_activity`, `login_attempts`, `password_reset_tokens`, and `audit_logs` support authentication, throttling, and traceability.
-
-See the [database guide](docs/DATABASE.md) for schema details and attendance calculations.
-
-## Project structure
-
-```text
-app/
-  admin_routes.py          Admin records and management endpoints
-  attendance_routes.py     Attendance, face enrollment/matching, and reports
-  auth_routes.py            Sign-in, sessions, password changes, and reset tokens
-  database.py               SQLite schema, migrations, and data helpers
-  lecturer_routes.py        Lecturer dashboard and scoped views
-  performance_routes.py     Lecturer activity reports and exports
-  recognition.py             OpenCV detection and LBPH matching
-  security.py                Passwords, sessions, throttling, and role checks
-  timetable_routes.py        Timetables and dated class-session workflows
-  static/                    Browser application (HTML, CSS, JavaScript)
-  cli.py                     Admin setup and synthetic demo commands
-docs/
-  DATABASE.md                Database structure and relationships
-  WINDOWS_SETUP.md           Windows installation and run guide
-tests/
-  test_database.py            Schema and migration tests
-  test_platform_api.py        API/service tests using synthetic data
-ARCHITECTURE.md               System design and operational limits
-GITHUB_METADATA.md            Suggested GitHub description and topics
-THIRD_PARTY_NOTICES.md        Dependency and bundled-asset notices
+```mermaid
+erDiagram
+    DEPARTMENTS ||--o{ CLASSES : contains
+    DEPARTMENTS ||--o{ SUBJECTS : offers
+    CLASSES ||--o{ STUDENTS : contains
+    STUDENTS ||--o{ SUBJECT_ENROLLMENTS : enrolls
+    SUBJECTS ||--o{ SUBJECT_ENROLLMENTS : includes
+    LECTURERS ||--o{ LECTURER_SUBJECT_ASSIGNMENTS : teaches
+    SUBJECTS ||--o{ LECTURER_SUBJECT_ASSIGNMENTS : assigned
+    CLASSES ||--o{ LECTURER_SUBJECT_ASSIGNMENTS : assigned
+    CLASSES ||--o{ CLASS_SESSIONS : schedules
+    SUBJECTS ||--o{ CLASS_SESSIONS : lesson
+    CLASS_SESSIONS ||--o| ATTENDANCE_SESSIONS : links
+    ATTENDANCE_SESSIONS ||--o{ ATTENDANCE_RECORDS : records
+    STUDENTS ||--o{ ATTENDANCE_RECORDS : receives
+    STUDENTS ||--o| FACE_PROFILES : consents
+    CHECKPOINT_RULES ||--o{ CHECKPOINT_RUNS : executes
+    CHECKPOINT_RUNS ||--o{ RECOGNITION_EVENTS : observes
+    CHECKPOINT_RUNS ||--o{ REVIEW_CASES : flags
 ```
 
-## Windows installation and setup
+The versioned SQLite schema maintains enrollment periods, dated sessions, attendance records, encrypted face profiles and audit history. See [database documentation](docs/DATABASE.md) for additional tables and migration details.
 
-Use PowerShell in the project folder. The exact lockfile is for Python 3.13.15 on Windows x64.
+## Installation (Windows)
+
+Use an authorized local copy of the repository. Python 3.13 is used in the examples. Open PowerShell in the project directory.
 
 ```powershell
 py -3.13 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements-lock.txt
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+.\.venv\Scripts\python.exe -m app.cli init-db
+.\.venv\Scripts\python.exe -m app.cli create-admin --email admin@example.invalid
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-To enable face enrollment, generate a key and put its output into `.env` as `FACE_ENCRYPTION_KEY`:
+Choose your own administrator email and a password of at least 12 characters. Copy the environment template only on initial setup. Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Use Ctrl+C to stop the server.
+
+### Optional sample data and camera setup
+
+After creating an administrator in an empty database, run:
 
 ```powershell
-python -m app.cli new-face-key
-notepad .env
+.\.venv\Scripts\python.exe -m app.cli seed-sample
 ```
 
-Keep `.env` and the key private. Losing the key prevents stored face templates from being decrypted. For another supported Python version or platform, install `requirements.txt` and run the tests before use.
+The command creates fictional students, subjects and manual attendance records for exploring the reporting features. It is idempotent and refuses a nonempty academic workspace without its seed marker. It creates zero biometric profiles or recognition events.
 
-Create the first administrator for a new local database; the command prompts for a password of at least 12 characters:
+To enable face enrollment, generate a local encryption key with `.\.venv\Scripts\python.exe -m app.cli new-face-key`, set FACE_ENCRYPTION_KEY in the private .env file and restart. Configure an actual device in Camera Settings. Set CHECKPOINT_CAMERA_ENABLED=true only when using the local checkpoint camera service. See the [Windows setup guide](docs/WINDOWS_SETUP.md).
+
+## Usage
+
+1. Sign in as an administrator. Create departments, classes, subjects, classroom assignments, lecturer accounts and student enrollments.
+2. Use **Semester Management** to preview and promote cohorts. Historical attendance and enrollment periods are preserved.
+3. Register students and obtain consent before collecting the three face views. Haar detection identifies face crops; LBPH histograms are encrypted and stored for matching.
+4. Schedule attendance checkpoints for assigned lessons. The worker checks recognition confidence, session mapping, active enrollment and timing. Completing an eligible checkpoint credits valid in-time matches once per student and lesson. Late or uncertain evidence may require review.
+5. Open **Students → Attendance graphs & overview** to inspect an individual student's overall and subject-wise attendance. Use **Attendance Reports** for filtered reports and exports. Lecturers can access their assigned classes and records.
+
+## Screenshots
+
+The following screenshots use fictional sample records.
+
+| Student management | Student attendance |
+| --- | --- |
+| ![Student records](docs/screenshots/students.png) | ![Attendance graphs](docs/screenshots/student-attendance.png) |
+
+<details>
+<summary>Mobile semester promotion</summary>
+
+![Semester promotion on mobile](docs/screenshots/semester-mobile.png)
+
+</details>
+
+## Testing
 
 ```powershell
-python -m app.cli create-admin --email admin@your-institution.edu
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m compileall -q app tests tools
 ```
 
-Optional fictional academic data can be added after the administrator is created:
+The browser checks require an existing Microsoft Edge installation. Run `python -m tools.browser_smoke` and `python -m tools.browser_student_management_smoke` from the activated project environment. The optional `python -m tools.browser_live_smoke --automatic` uses synthetic recognition inputs.
 
-```powershell
-python -m app.cli seed-demo
-```
-
-The demo command prints a temporary lecturer password once and requires a password change on first sign-in. It creates no face photographs or templates. Do not seed demo records into an institutional database.
-
-## Environment configuration
-
-The real `.env` is local-only. `.env.example` contains safe defaults:
-
-| Variable | Purpose | Local default |
-|---|---|---|
-| `ATTENDANCE_DATA_DIR` | Directory for the SQLite database and runtime data. | `./var` |
-| `SESSION_COOKIE_SECURE` | Adds the cookie `Secure` attribute when served over HTTPS. | `false` for local HTTP |
-| `FACE_ENCRYPTION_KEY` | Fernet key for face templates; leave blank to disable face enrollment. | blank |
-
-Set `ATTENDANCE_DATA_DIR` before starting Uvicorn if you want the database outside the repository. For HTTPS deployment, set `SESSION_COOKIE_SECURE=true`. Keep the face key backed up securely and separate from source code and database backups.
-
-## Run the application
-
-```powershell
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The backend and browser application use this one server. Stop it with `Ctrl+C`. Camera permissions are requested only after an enrollment or scan action; modern browsers treat localhost as a secure context.
-
-See the [Windows setup guide](docs/WINDOWS_SETUP.md) for the longer setup walkthrough and dependency notes.
-
-## Run tests
-
-```powershell
-python -m pip install -r requirements-dev.txt
-python -m unittest discover -s tests -v
-```
-
-The suite covers schema initialization and migration, authentication and roles, attendance calculations, class sessions, reporting, enrollment consent/key handling, mocked recognition outcomes, template encryption/reload, confirmation, and duplicate prevention. The tests use temporary SQLite databases and synthetic or mocked frames; they do not test physical webcam hardware or recognition accuracy. These route/service tests are not a full browser end-to-end suite.
+Local Windows verification passed 82 automated tests, a fresh dependency installation, Python and JavaScript syntax checks, application startup and three isolated Edge workflows. Browser tests exercised administrator and lecturer navigation, student management, reports and automatic attendance with synthetic recognition inputs. Physical webcam accuracy was outside this verification. The offline browser tests reused an installed Playwright environment.
 
 ## Security and privacy
 
-- Passwords are hashed with Argon2. Session tokens are random and only their hashes are stored in the database; cookies are HttpOnly and SameSite=Strict.
-- Admin and lecturer permissions are checked in backend routes. Lecturer access is scoped to assigned subject/class pairs.
-- Mutating API requests require same-origin headers. The application sets a content security policy and other browser security headers and limits request bodies.
-- Face templates use Fernet encryption with `FACE_ENCRYPTION_KEY`. The local SQLite database itself is not encrypted.
-- New camera frames are handled in memory and not retained as photographs or video. Use consent, verify identity in person, and delete templates when no longer required.
-- `.gitignore` excludes local databases, environment files, runtime data, face images/video, backups, virtual environments, caches, and personal learning materials. Never commit real attendance data or biometric information.
-- For deployment beyond local development, configure HTTPS and secure cookies, protected backups, access monitoring, key management, a retention policy, and applicable biometric/privacy safeguards.
+Passwords are hashed with Argon2, session cookies are HttpOnly and state-changing requests are origin-checked. The server enforces role-based permissions. Face templates are encrypted with Fernet and require consent. Keep the local database, encryption key, credentials and attendance exports private. HTTPS and institutional data-retention rules require additional configuration before use beyond localhost.
 
-This is an academic prototype, not a production-hardened service or an independently audited biometric system.
+## Limitations and future improvements
 
-## Current limitations and next steps
-
-Automated tests and local browser checks cover core application behavior and the Admin/Lecturer dashboards. A physical webcam evaluation with a consenting participant, browser camera-permission edge cases, full browser end-to-end coverage of every form/export, independent security testing, and institutional privacy review remain to be completed before institutional deployment. The project does not send email; password reset tokens must be delivered through a separate trusted channel.
-
-Potential improvements include a repeatable browser end-to-end suite, a documented operational backup/retention process, and a consented device evaluation across lighting and camera conditions.
+- Haar detection and LBPH matching are sensitive to lighting, pose and camera quality. Reliable liveness detection and multi-person accuracy require independent evaluation.
+- Physical camera availability and permissions depend on the host.
+- SQLite and the single-worker scheduler are designed for local operation. Larger deployments require concurrency, capacity and operational testing.
+- Future work includes evaluated recognition and liveness methods, broader accessibility checks, and stronger deployment and privacy controls.
 
 ## License
 
-The project’s original source and documentation are **All Rights Reserved** under [LICENSE](LICENSE). This does not change the separate licenses of dependencies and bundled components; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Copyright © 2026 Madhu M Nimbalagundi. All rights reserved. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for applicable terms and dependency notices.

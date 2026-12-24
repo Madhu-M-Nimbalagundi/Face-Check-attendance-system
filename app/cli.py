@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import secrets
 import sys
-from datetime import timedelta
 
 from . import database
+from .crypto import new_key
 from .security import hash_password
 from .timeutil import now_kolkata
 
@@ -50,42 +49,16 @@ def set_password(email: str) -> None:
 
 
 def seed_demo() -> None:
+    from .college_fixture import install
     database.initialize()
-    with database.connection() as db:
-        if not db.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
-            raise ValueError("Create the first administrator before seeding demonstration data.")
-        if db.execute("SELECT 1 FROM departments WHERE code='DEMO' OR code='D-SYN' ").fetchone():
-            raise ValueError("Synthetic demonstration data already exists.")
-        department_id = db.execute("INSERT INTO departments(code,name) VALUES('D-SYN','Sample Studies')").lastrowid
-        class_id = db.execute("INSERT INTO classes(code,name,department_id,semester,academic_year) VALUES('SYN-1A','Sample Class A',?,1,'2026-27')", (department_id,)).lastrowid
-        subject_id = db.execute("INSERT INTO subjects(subject_code,name,department_id,semester) VALUES('SYN101','Sample Foundations',?,1)", (department_id,)).lastrowid
-        lecturer_password = "Demo-" + secrets.token_urlsafe(18)
-        now = now_kolkata()
-        lecturer_id = db.execute("INSERT INTO users(email,password_hash,role,created_at,password_change_required) VALUES(?,?, 'lecturer',?,1)",
-                                 ("lecturer.sample@example.invalid",hash_password(lecturer_password),now.isoformat(timespec="seconds"))).lastrowid
-        db.execute("INSERT INTO lecturers(user_id,staff_code,full_name) VALUES(?,?,?)", (lecturer_id,"SYN-T01","Taylor Example"))
-        db.execute("INSERT INTO lecturer_subject_assignments(lecturer_user_id,subject_id,class_id) VALUES(?,?,?)", (lecturer_id,subject_id,class_id))
-        roster = [("SYN-001","Alex Sample"),("SYN-002","Bailey Example"),("SYN-003","Casey Fiction"),("SYN-004","Drew Placeholder"),("SYN-005","Emery Sample"),("SYN-006","Finley Example")]
-        student_ids = []
-        for roll, name in roster:
-            student_id = db.execute("INSERT INTO students(roll_number,full_name,department_id,class_id,created_at) VALUES(?,?,?,?,?)",
-                                    (roll,name,department_id,class_id,now.isoformat(timespec="seconds"))).lastrowid
-            student_ids.append(student_id)
-            db.execute("INSERT INTO subject_enrollments(student_id,subject_id,enrolled_from) VALUES(?,?,?)",
-                       (student_id,subject_id,(now.date()-timedelta(days=30)).isoformat()))
-        for day_offset, present_indices in [(2,{0,1,2,4,5}),(1,{0,2,3,4})]:
-            start = now - timedelta(days=day_offset)
-            session_id = db.execute("INSERT INTO attendance_sessions(subject_id,class_id,started_at,status,created_by,created_at) VALUES(?,?,?,'conducted',?,?)",
-                                    (subject_id,class_id,start.isoformat(timespec="seconds"),lecturer_id,now.isoformat(timespec="seconds"))).lastrowid
-            for index, student_id in enumerate(student_ids):
-                status = "present" if index in present_indices else "absent"
-                db.execute("INSERT INTO attendance_records(session_id,student_id,status,method,checked_at,marked_by,updated_at) VALUES(?,?,?,'manual',?,?,?)",
-                           (session_id,student_id,status,start.isoformat(timespec="seconds") if status=="present" else None,lecturer_id,now.isoformat(timespec="seconds")))
-        database.audit(db, None, "seed_synthetic_demo", "department", department_id)
-    print("Synthetic academic records added (fictional identities only).")
-    print("Temporary lecturer sign-in: lecturer.sample@example.invalid")
-    print(f"Temporary password (shown once): {lecturer_password}")
-    print("The lecturer must change the password after signing in.")
+    install()
+    print("Fictional college added. Use set-password locally for a selected faculty account.")
+
+
+def seed_sample() -> None:
+    from .interview_demo import seed
+    database.initialize()
+    print(seed(require_empty=True))
 
 
 def main() -> None:
@@ -95,14 +68,25 @@ def main() -> None:
     admin.add_argument("--email", required=True)
     reset = sub.add_parser("set-password", help="Reset an account password locally")
     reset.add_argument("--email", required=True)
+    sub.add_parser("init-db", help="Initialize or migrate the selected database")
+    sub.add_parser("seed-sample", help="Create a small fictional attendance dataset in an empty database")
     sub.add_parser("seed-demo", help="Add fictional academic records for screenshots and testing")
     sub.add_parser("new-face-key", help="Print a new biometric encryption key")
     args = parser.parse_args()
     try:
-        if args.command == "create-admin": create_admin(args.email)
-        elif args.command == "set-password": set_password(args.email)
-        elif args.command == "seed-demo": seed_demo()
-        elif args.command == "new-face-key": print(__import__("app.crypto",fromlist=["new_key"]).new_key())
+        if args.command == "create-admin":
+            create_admin(args.email)
+        elif args.command == "set-password":
+            set_password(args.email)
+        elif args.command == "init-db":
+            database.initialize()
+            print("Database initialized.")
+        elif args.command == "seed-sample":
+            seed_sample()
+        elif args.command == "seed-demo":
+            seed_demo()
+        elif args.command == "new-face-key":
+            print(new_key())
     except (ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc

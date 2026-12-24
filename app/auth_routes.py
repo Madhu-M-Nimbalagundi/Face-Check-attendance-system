@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import secrets
-from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -13,7 +11,7 @@ from pydantic import BaseModel, Field
 from . import database
 from .security import (
     SESSION_COOKIE, _dummy_hash, attempt_fingerprint, create_session, get_current_user,
-    hash_password, ip_fingerprint, login_allowed, record_login_attempt, token_digest,
+    hash_password, ip_fingerprint, reserve_login_attempt, release_successful_attempt, token_digest,
     verify_password,
 )
 from .timeutil import now_kolkata
@@ -47,7 +45,8 @@ def _set_session_cookie(response: Response, token: str, expires: str) -> None:
 def login(body: LoginBody, request: Request, response: Response):
     email = body.email.strip().lower()
     fingerprint = attempt_fingerprint(email, request)
-    if not login_allowed(fingerprint):
+    attempt_id=reserve_login_attempt(fingerprint)
+    if attempt_id is None:
         raise HTTPException(429, "Too many attempts. Wait 15 minutes and try again.")
     valid_email = bool(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email))
     user = database.get_user_by_email(email) if valid_email else None
@@ -55,14 +54,18 @@ def login(body: LoginBody, request: Request, response: Response):
     succeeded = bool(user and user["is_active"] and matched)
     now = now_kolkata().isoformat(timespec="seconds")
     if not succeeded:
-        record_login_attempt(fingerprint)
         with database.connection() as db:
             db.execute("INSERT INTO login_activity(user_id,attempted_email,role,login_at,succeeded,ip_fingerprint) VALUES(?,?,?,?,0,?)",
                        (user["id"] if user else None, email[:254], user["role"] if user else None, now, ip_fingerprint(request)))
         raise HTTPException(401, "Email or password is incorrect.")
+    release_successful_attempt(attempt_id,fingerprint)
     token, digest, expires = create_session(user["id"], request, body.remember)
     response_body = {"id": user["id"], "email": user["email"], "role": user["role"],
                      "password_change_required": bool(user["password_change_required"])}
+    if user["role"]=="lecturer":
+        with database.connection() as db:
+            lecturer=db.execute("SELECT full_name FROM lecturers WHERE user_id=?",(user["id"],)).fetchone()
+        response_body["full_name"]=lecturer[0] if lecturer else "Lecturer"
     _set_session_cookie(response, token, expires)
     response.headers["Cache-Control"] = "no-store"
     return response_body
@@ -104,7 +107,7 @@ def change_password(body: PasswordBody, response: Response, user: dict = Depends
 def reset_password(body: ResetBody):
     digest = token_digest(body.token)
     now = now_kolkata().isoformat(timespec="seconds")
-    with database.connection() as db:
+    with database.connection(immediate=True) as db:
         token = db.execute("SELECT user_id,expires_at,used_at FROM password_reset_tokens WHERE token_hash=?", (digest,)).fetchone()
         if token is None or token["used_at"] or token["expires_at"] <= now:
             raise HTTPException(400, "Reset token is invalid or expired.")
